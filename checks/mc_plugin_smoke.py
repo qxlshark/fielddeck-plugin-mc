@@ -727,19 +727,22 @@ async def test_real_tmux_if_available(tmp: Path):
         assert snap_k['status'] == 'crashed' and snap_k['exitCode'] == 137, snap_k
 
         # 3) Real pipe-pane live log streaming + graceful stop
+        live_script = wd / 'live_echo.py'
+        live_script.write_text(
+            'import sys\n'
+            'print("ready", flush=True)\n'
+            'for line in sys.stdin:\n'
+            '    cmd = line.strip()\n'
+            '    print("ECHO:" + cmd, flush=True)\n'
+            '    if cmd == "stop":\n'
+            '        break\n',
+            encoding='utf-8',
+        )
         await mgr.save_instance({
             'id': live_id,
             'name': 'LiveTest',
             'workdir': str(wd),
-            'command': [
-                sys.executable,
-                '-c',
-                'import sys; print("ready", flush=True)\n'
-                'for line in sys.stdin:\n'
-                '    cmd = line.strip()\n'
-                '    print("ECHO:" + cmd, flush=True)\n'
-                '    if cmd == "stop": break\n',
-            ],
+            'command': [sys.executable, str(live_script)],
             'stopTimeoutSeconds': 5,
         })
         await mgr.start(live_id)
