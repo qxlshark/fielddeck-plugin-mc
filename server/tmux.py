@@ -237,42 +237,52 @@ class TmuxClient:
         return await self._runner([self.tmux_bin, *args])
 
     async def inspect_session(self, session: str) -> SessionState | None:
-        res = await self._run(
-            'list-panes',
-            '-t',
-            session,
-            '-F',
-            '#{pane_dead}|#{pane_dead_status}|#{pane_dead_signal}|#{pane_pid}',
-        )
-        if res.returncode != 0:
-            if _is_missing_session_error(res.stderr):
+        # In tmux, PTY EOF can set pane_dead=1 milliseconds before SIGCHLD/waitpid
+        # populates pane_dead_status or pane_dead_signal. Briefly retry when both are empty.
+        attempts = 1 if self.is_custom_runner else 6
+        last_state: SessionState | None = None
+        for attempt in range(attempts):
+            res = await self._run(
+                'list-panes',
+                '-t',
+                session,
+                '-F',
+                '#{pane_dead}|#{pane_dead_status}|#{pane_dead_signal}|#{pane_pid}',
+            )
+            if res.returncode != 0:
+                if _is_missing_session_error(res.stderr):
+                    return None
                 return None
-            return None
 
-        line = ''
-        for candidate in res.stdout.splitlines():
-            if candidate.strip():
-                line = candidate.strip()
-                break
-        if not line:
-            return None
+            line = ''
+            for candidate in res.stdout.splitlines():
+                if candidate.strip():
+                    line = candidate.strip()
+                    break
+            if not line:
+                return None
 
-        parts = line.split('|')
-        if len(parts) < 4:
-            parts.extend([''] * (4 - len(parts)))
-        pane_dead = parts[0].strip() == '1'
-        dead_status = _parse_optional_int(parts[1])
-        dead_signal = parse_signal_value(parts[2])
-        pane_pid = _parse_optional_int(parts[3])
-        exit_code = compute_exit_code(pane_dead, dead_status, dead_signal)
-        return SessionState(
-            session=session,
-            pane_dead=pane_dead,
-            pane_dead_status=dead_status,
-            pane_dead_signal=dead_signal,
-            pane_pid=pane_pid,
-            exit_code=exit_code,
-        )
+            parts = line.split('|')
+            if len(parts) < 4:
+                parts.extend([''] * (4 - len(parts)))
+            pane_dead = parts[0].strip() == '1'
+            dead_status = _parse_optional_int(parts[1])
+            dead_signal = parse_signal_value(parts[2])
+            pane_pid = _parse_optional_int(parts[3])
+            exit_code = compute_exit_code(pane_dead, dead_status, dead_signal)
+            last_state = SessionState(
+                session=session,
+                pane_dead=pane_dead,
+                pane_dead_status=dead_status,
+                pane_dead_signal=dead_signal,
+                pane_pid=pane_pid,
+                exit_code=exit_code,
+            )
+            if not pane_dead or dead_status is not None or dead_signal is not None:
+                return last_state
+            if attempt + 1 < attempts:
+                await asyncio.sleep(0.025)
+        return last_state
 
     async def attach_pipe_pane(self, session: str, log_file: Path) -> None:
         log_file.parent.mkdir(parents=True, exist_ok=True)
