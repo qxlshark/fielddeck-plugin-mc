@@ -237,9 +237,9 @@ class TmuxClient:
         return await self._runner([self.tmux_bin, *args])
 
     async def inspect_session(self, session: str) -> SessionState | None:
-        # In tmux, PTY EOF can set pane_dead=1 milliseconds before SIGCHLD/waitpid
-        # populates pane_dead_status or pane_dead_signal. Briefly retry when both are empty.
-        attempts = 1 if self.is_custom_runner else 6
+        # In tmux, PTY EOF can set pane_dead=1 before SIGCHLD/waitpid populates
+        # pane_dead_status or pane_dead_signal (especially for large JVMs releasing GBs of RAM).
+        attempts = 1 if self.is_custom_runner else 12
         last_state: SessionState | None = None
         for attempt in range(attempts):
             res = await self._run(
@@ -281,7 +281,7 @@ class TmuxClient:
             if not pane_dead or dead_status is not None or dead_signal is not None:
                 return last_state
             if attempt + 1 < attempts:
-                await asyncio.sleep(0.025)
+                await asyncio.sleep(0.05)
         return last_state
 
     async def attach_pipe_pane(self, session: str, log_file: Path) -> None:
