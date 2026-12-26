@@ -223,10 +223,40 @@ class TmuxClient:
     def __init__(self, runner: CommandRunner | None = None, *, tmux_bin: str = 'tmux'):
         self._runner: CommandRunner = runner or default_subprocess_runner
         self.tmux_bin = tmux_bin
+        self._exit_files: dict[str, Path] = {}
 
     @property
     def is_custom_runner(self) -> bool:
         return self._runner is not default_subprocess_runner
+
+    @staticmethod
+    def _resolve_child_pid(pane_pid: int | None) -> int | None:
+        if pane_pid is None or os.name != 'posix':
+            return pane_pid
+        try:
+            comm = Path(f'/proc/{pane_pid}/comm').read_text(encoding='utf-8', errors='ignore').strip()
+            if comm != 'sh':
+                return pane_pid
+            raw = Path(f'/proc/{pane_pid}/task/{pane_pid}/children').read_text(encoding='utf-8', errors='ignore').strip()
+            if raw:
+                first = raw.split()[0]
+                if first.isdigit():
+                    return int(first)
+        except OSError:
+            pass
+        return pane_pid
+
+    def _read_exit_file(self, session: str) -> int | None:
+        path = self._exit_files.get(session)
+        if path is None:
+            return None
+        try:
+            text = path.read_text(encoding='utf-8').strip()
+            if text:
+                return int(text)
+        except (OSError, ValueError):
+            pass
+        return None
 
     def is_available(self) -> bool:
         if self.is_custom_runner:
@@ -268,7 +298,12 @@ class TmuxClient:
             pane_dead = parts[0].strip() == '1'
             dead_status = _parse_optional_int(parts[1])
             dead_signal = parse_signal_value(parts[2])
-            pane_pid = _parse_optional_int(parts[3])
+            raw_pid = _parse_optional_int(parts[3])
+            pane_pid = raw_pid if (pane_dead or self.is_custom_runner) else self._resolve_child_pid(raw_pid)
+            if pane_dead and dead_status is None and dead_signal is None and not self.is_custom_runner:
+                file_code = self._read_exit_file(session)
+                if file_code is not None:
+                    dead_status = file_code
             exit_code = compute_exit_code(pane_dead, dead_status, dead_signal)
             last_state = SessionState(
                 session=session,
@@ -313,6 +348,26 @@ class TmuxClient:
 
         prepare_log_file(log_file, truncate=truncate_log)
 
+        launch_argv = [str(a) for a in argv]
+        if not self.is_custom_runner and Path('/bin/sh').is_file():
+            # Minimal foreground POSIX exit-status wrapper: preserves TTY stdin/stdout
+            # directly while guaranteeing exact exit code & signal status (128+sig)
+            # even for multi-threaded JVMs where tmux's pane_dead_signal can stay empty.
+            exit_file = log_file.with_suffix('.exit')
+            try:
+                exit_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._exit_files[session] = exit_file
+            launch_argv = [
+                '/bin/sh',
+                '-c',
+                'ef="$1"; shift; rm -f "$ef"; "$@"; ec=$?; printf "%d\\n" "$ec" > "$ef"; exit "$ec"',
+                '_',
+                str(exit_file),
+                *launch_argv,
+            ]
+
         new_session_args = [
             'new-session',
             '-d',
@@ -321,7 +376,7 @@ class TmuxClient:
             '-c',
             str(workdir),
             '--',
-            *[str(a) for a in argv],
+            *launch_argv,
         ]
 
         res: CommandResult | None = None
