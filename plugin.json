@@ -1,0 +1,24 @@
+{
+  "id": "mc",
+  "version": "0.1.0",
+  "apiVersion": 2,
+  "scope": "both",
+  "title": "Minecraft 服务端",
+  "description": "基于 tmux 托管多实例 Minecraft 服务端，支持崩溃自动重启与多窗格共享日志终端",
+  "requires": [],
+  "externalRequirements": [
+    {
+      "name": "tmux",
+      "check": "bin:tmux",
+      "hint": "请在目标主机安装 tmux（如 sudo apt install tmux）后使用 Minecraft 服务端托管功能"
+    },
+    {
+      "name": "Java Runtime",
+      "check": "bin:java",
+      "hint": "请在目标主机安装与服务端版本匹配的 Java（如 OpenJDK 21 / 17）"
+    }
+  ],
+  "serverEntry": "server/__init__.py",
+  "clientDir": "web",
+  "clientEntry": "index.js"
+}
