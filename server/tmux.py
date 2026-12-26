@@ -313,7 +313,7 @@ class TmuxClient:
 
         prepare_log_file(log_file, truncate=truncate_log)
 
-        res = await self._run(
+        new_session_args = [
             'new-session',
             '-d',
             '-s',
@@ -322,7 +322,34 @@ class TmuxClient:
             str(workdir),
             '--',
             *[str(a) for a in argv],
-        )
+        ]
+
+        res: CommandResult | None = None
+        if not self.is_custom_runner:
+            systemd_run = shutil.which('systemd-run')
+            if systemd_run:
+                probe = await self._run('display-message', '-p', '#{pid}')
+                if probe.returncode != 0:
+                    # Boot the tmux server in its own transient systemd user scope so
+                    # restarting fielddeck@gateway.service (KillMode=control-group)
+                    # never terminates running Minecraft server processes.
+                    scoped = await self._runner(
+                        [
+                            systemd_run,
+                            '--user',
+                            '--scope',
+                            '--quiet',
+                            '--description=Fielddeck MC tmux server',
+                            '--',
+                            self.tmux_bin,
+                            *new_session_args,
+                        ]
+                    )
+                    if scoped.returncode == 0:
+                        res = scoped
+
+        if res is None:
+            res = await self._run(*new_session_args)
         if res.returncode != 0:
             raise TmuxError('tmux_start_failed', f'启动 tmux 会话失败: {res.stderr.strip() or res.returncode}')
 
