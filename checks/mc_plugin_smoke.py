@@ -18,7 +18,7 @@ PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
-from server.manager import McManager, McManagerError
+from server.manager import DISK_CACHE_TTL, McManager, McManagerError, scan_directory_usage
 from server.store import InstanceStore, validate_instance_dict
 from server.tmux import (
     CommandResult,
@@ -203,6 +203,16 @@ def test_store_and_helpers(tmp: Path):
     assert compute_exit_code(True, 0, 9) == 137
     assert compute_exit_code(True, None, 15) == 143
     assert strip_ansi('\x1b[32m[INFO]\x1b[0m Server ready!\r\n') == '[INFO] Server ready!\n'
+    # Enhanced JLine / OSC / DCS / C0-C1 / replacement / stray prompt cleaning
+    assert strip_ansi('\x1b]0;Minecraft 1.21.1\x07[12:34:56 INFO]: 服务器已启动') == '[12:34:56 INFO]: 服务器已启动'
+    assert strip_ansi('\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\') == 'link'
+    assert strip_ansi('\x1bP+q544e\x1b\\[12:34:56] [INFO]: 你好世界') == '[12:34:56] [INFO]: 你好世界'
+    assert strip_ansi('\x1b[?2004h\ufffd[12:34:56] [INFO]: ok\ufffd\x1b[?2004l') == '[12:34:56] [INFO]: ok'
+    assert strip_ansi('\x1b(B\x1b=中文\t保留\n换行') == '中文\t保留\n换行'
+    assert strip_ansi('a\x00\x08\x0b\x0c\x0e\x1f\x7f\x80\x9b\x9fb') == 'ab'
+    assert strip_ansi('x\x00\ufffdy\ufffdz') == 'xy\ufffdz'
+    assert strip_ansi('\u21d2 [12:34:56] [Server thread/INFO]: Ready') == '[12:34:56] [Server thread/INFO]: Ready'
+    assert strip_ansi('[12:34:56] [INFO]: msg \u21d2 [12:34:56]') == '[12:34:56] [INFO]: msg \u21d2 [12:34:56]'
 
     # Validation checks
     valid_dir = tmp / 'survival'
@@ -507,6 +517,136 @@ async def test_multi_subscriber_log_isolation(tmp: Path):
     print('PASS: multi-subscriber log fan-out, zero cross-talk, dedup per peer, truncation recovery, and cleanup')
 
 
+async def test_disk_usage_scanner_and_op(tmp: Path):
+    # 1) Direct scan_directory_usage with nested dirs & symlink ignored
+    wd1 = tmp / 'disk_alpha'
+    nested = wd1 / 'world' / 'region'
+    nested.mkdir(parents=True)
+    (wd1 / 'server.jar').write_bytes(b'a' * 100)
+    (nested / 'r.0.0.mca').write_bytes(b'b' * 250)
+
+    outside = tmp / 'outside_big.bin'
+    outside.write_bytes(b'z' * 5000)
+    symlink_supported = False
+    try:
+        (wd1 / 'link_big.bin').symlink_to(outside)
+        symlink_supported = True
+    except (OSError, NotImplementedError):
+        pass
+
+    total_bytes, file_count = scan_directory_usage(wd1)
+    assert total_bytes == 350 and file_count == 2, (total_bytes, file_count, symlink_supported)
+
+    # Missing directory raises FileNotFoundError
+    assert_raises(FileNotFoundError, scan_directory_usage, tmp / 'no_such_dir')
+
+    # 2) Second workdir for multi-instance scan
+    wd2 = tmp / 'disk_beta'
+    wd2.mkdir()
+    (wd2 / 'paper.jar').write_bytes(b'c' * 400)
+
+    harness = FakeTmuxHarness()
+    store = InstanceStore(tmp / 'disk.json')
+    peer = FakePeer('viewer', perms={'mc.read'})
+    mgr = McManager(store, TmuxClient(runner=harness.runner), log_dir=tmp / 'logs_disk', peers_provider=lambda: [peer])
+    await mgr.startup()
+    try:
+        await mgr.save_instance({'id': 'alpha', 'name': 'Alpha', 'workdir': str(wd1), 'command': ['java', '-jar', 'server.jar']})
+        await mgr.save_instance({'id': 'beta', 'name': 'Beta', 'workdir': str(wd2), 'command': ['java', '-jar', 'paper.jar']})
+
+        # Wait briefly for background scan triggered by save_instance()
+        await asyncio.sleep(0.15)
+        snaps = mgr.list_snapshots()
+        by_id = {s['id']: s for s in snaps}
+        assert by_id['alpha']['diskBytes'] == 350 and by_id['alpha']['diskFiles'] == 2
+        assert by_id['alpha']['diskUpdatedAt'] is not None and by_id['alpha']['diskScanning'] is False
+        assert by_id['beta']['diskBytes'] == 400 and by_id['beta']['diskFiles'] == 1
+        assert any(m.get('op') == 'mc.status' and m.get('instance', {}).get('diskBytes') == 350 for m in peer.messages)
+
+        # Modify file: cached non-force refresh skips rescan (TTL fresh)
+        (wd1 / 'extra.dat').write_bytes(b'x' * 50)
+        cached_snap = await mgr.refresh_disk_usage('alpha', force=False, ttl=DISK_CACHE_TTL)
+        assert cached_snap['diskBytes'] == 350 and cached_snap['diskFiles'] == 2
+
+        # Force refresh picks up the new file immediately
+        refreshed = await mgr.refresh_disk_usage('alpha', force=True)
+        assert refreshed['diskBytes'] == 400 and refreshed['diskFiles'] == 3
+
+        # Stale cache triggers lazy non-blocking scan from list_snapshots()
+        (wd1 / 'extra2.dat').write_bytes(b'y' * 20)
+        mgr._runtime('alpha').disk_updated_at = time.time() - (DISK_CACHE_TTL + 5)
+        lazy_snaps = mgr.list_snapshots()
+        alpha_lazy = next(s for s in lazy_snaps if s['id'] == 'alpha')
+        assert alpha_lazy['diskBytes'] == 400  # returns cached value immediately without blocking
+        assert alpha_lazy['diskScanning'] is True
+        await asyncio.sleep(0.15)
+        assert mgr.snapshot(store.get('alpha'))['diskBytes'] == 420
+
+        # Refresh all instances at once
+        (wd2 / 'world.dat').write_bytes(b'w' * 100)
+        all_snaps = await mgr.refresh_disk_usage(None, force=True)
+        all_by_id = {s['id']: s for s in all_snaps}
+        assert all_by_id['alpha']['diskBytes'] == 420
+        assert all_by_id['beta']['diskBytes'] == 500 and all_by_id['beta']['diskFiles'] == 2
+
+        # Direct op registration check (even without full Fielddeck kernel on Windows)
+        registered_ops = {}
+        hooks = {}
+
+        class FakeApi:
+            def __init__(self):
+                self.kernel = SimpleNamespace(clients=[])
+
+            def capability(self, *args, **kwargs):
+                pass
+
+            def operation(self, name, perm, handler, background=False):
+                registered_ops[name] = (perm, handler, background)
+
+            def on(self, event, handler):
+                hooks[event] = handler
+
+            def metadata(self, **kwargs):
+                pass
+
+        from kernel import RequestError as KernelRequestError
+        import server as plugin_mod
+
+        old_mc_cfg = os.environ.get('FIELDDECK_MC_CONFIG')
+        old_mc_log = os.environ.get('FIELDDECK_MC_LOG_DIR')
+        os.environ['FIELDDECK_MC_CONFIG'] = str(tmp / 'disk.json')
+        os.environ['FIELDDECK_MC_LOG_DIR'] = str(tmp / 'logs_disk')
+        try:
+            fake_api = FakeApi()
+            plugin_mod.setup(fake_api)
+            assert 'mc.disk' in registered_ops
+            perm, handler, bg = registered_ops['mc.disk']
+            assert perm == 'mc.read' and bg is True
+            await hooks['startup']()
+            try:
+                res_one = await handler(peer, {'instanceId': 'alpha'})
+                assert res_one['instance']['id'] == 'alpha' and res_one['instance']['diskBytes'] == 420
+                res_all = await handler(peer, {'force': True})
+                assert {i['id'] for i in res_all['instances']} == {'alpha', 'beta'}
+                err = await assert_raises_async(KernelRequestError, handler(peer, {'instanceId': ''}))
+                assert err.code == 'invalid'
+            finally:
+                await hooks['shutdown']()
+        finally:
+            if old_mc_cfg is None:
+                os.environ.pop('FIELDDECK_MC_CONFIG', None)
+            else:
+                os.environ['FIELDDECK_MC_CONFIG'] = old_mc_cfg
+            if old_mc_log is None:
+                os.environ.pop('FIELDDECK_MC_LOG_DIR', None)
+            else:
+                os.environ['FIELDDECK_MC_LOG_DIR'] = old_mc_log
+    finally:
+        await mgr.shutdown()
+
+    print('PASS: scan_directory_usage, non-blocking disk cache, mc.disk op, and symlink handling')
+
+
 async def test_gateway_restart_adoption(tmp: Path):
     harness = FakeTmuxHarness()
     wd = tmp / 'mc_adopt'
@@ -628,11 +768,16 @@ async def test_fielddeck_kernel_gateway_integration(tmp: Path):
             })
             assert saved['op'] == 'mc.save' and saved['instance']['id'] == 'survival'
 
-            # Viewer: can list & subscribe; forbidden on control & manage ops
+            # Viewer: can list, disk-scan & subscribe; forbidden on control & manage ops
             ws_viewer = await client.ws_connect(url('/ws'), headers=viewer_hdr)
             await ws_viewer.receive_json(timeout=3)
             v_list = await rpc(ws_viewer, {'op': 'mc.list', 'id': 'vl1'})
             assert v_list['op'] == 'mc.list' and len(v_list['instances']) == 1
+            v_disk_one = await rpc(ws_viewer, {'op': 'mc.disk', 'id': 'vd1', 'instanceId': 'survival', 'force': True})
+            assert v_disk_one['op'] == 'mc.disk' and v_disk_one['instance']['id'] == 'survival'
+            assert isinstance(v_disk_one['instance']['diskBytes'], int)
+            v_disk_all = await rpc(ws_viewer, {'op': 'mc.disk', 'id': 'vd2'})
+            assert v_disk_all['op'] == 'mc.disk' and len(v_disk_all['instances']) == 1
             v_sub = await rpc(ws_viewer, {'op': 'mc.logs.subscribe', 'id': 'vs1', 'instanceId': 'survival', 'subId': 'p1'})
             assert v_sub['op'] == 'mc.logs.subscribe' and v_sub['instanceId'] == 'survival'
             for idx, forbidden_op in enumerate(('mc.start', 'mc.stop', 'mc.kill', 'mc.restart', 'mc.command', 'mc.save', 'mc.delete')):
@@ -777,6 +922,7 @@ async def main():
         await test_lifecycle_stop_kill_restart(tmp)
         await test_crash_auto_restart_state_machine(tmp)
         await test_multi_subscriber_log_isolation(tmp)
+        await test_disk_usage_scanner_and_op(tmp)
         await test_gateway_restart_adoption(tmp)
         await test_fielddeck_kernel_gateway_integration(tmp)
         await test_real_tmux_if_available(tmp)

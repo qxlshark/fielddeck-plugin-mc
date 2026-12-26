@@ -26,6 +26,40 @@ export function classifyLogLine(text) {
   return '';
 }
 
+export function formatBytes(bytes) {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '--';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const units = ['KiB', 'MiB', 'GiB', 'TiB'];
+  let value = bytes / 1024;
+  let idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
+  }
+  return `${value >= 100 ? value.toFixed(1) : value.toFixed(2)} ${units[idx]}`;
+}
+
+function formatDiskTooltip(inst, scanning) {
+  const parts = [];
+  const hasDisk = typeof inst?.diskBytes === 'number' && Number.isFinite(inst.diskBytes) && inst.diskBytes >= 0;
+  if (hasDisk) {
+    parts.push(`目录占用: ${formatBytes(inst.diskBytes)}`);
+  } else if (inst?.diskError) {
+    parts.push(`目录统计失败: ${inst.diskError}`);
+  } else {
+    parts.push('目录占用: 暂无');
+  }
+  if (typeof inst?.diskFiles === 'number' && Number.isFinite(inst.diskFiles) && inst.diskFiles >= 0) {
+    parts.push(`${inst.diskFiles.toLocaleString('en-US')} 个文件`);
+  }
+  if (typeof inst?.diskUpdatedAt === 'number' && Number.isFinite(inst.diskUpdatedAt)) {
+    const timeStr = new Date(inst.diskUpdatedAt * 1000).toLocaleTimeString('zh-CN', { hour12: false });
+    parts.push(`更新于 ${timeStr}`);
+  }
+  parts.push(scanning ? '正在统计…' : '点击重新统计');
+  return parts.join(' · ');
+}
+
 export class CommandHistory {
   constructor(limit = MAX_HISTORY) {
     this.limit = limit;
@@ -307,6 +341,7 @@ function mountManager(hostEl, ctx, api) {
   let loading = false;
   let errorText = '';
   const busyIds = new Set();
+  const diskBusyIds = new Set();
 
   function openConsoleFor(inst) {
     const opts = {
@@ -337,10 +372,37 @@ function mountManager(hostEl, ctx, api) {
     }
   }
 
+  async function refreshDisk(inst) {
+    if (diskBusyIds.has(inst.id) || inst.diskScanning || ctx.signal.aborted) return;
+    diskBusyIds.add(inst.id);
+    render();
+    try {
+      const res = await ctx.request('mc.disk', { instanceId: inst.id, force: true });
+      if (!ctx.signal.aborted && res?.instance) {
+        applyStatusMessage(instances, { op: 'mc.status', instance: res.instance });
+      }
+    } catch (err) {
+      if (!ctx.signal.aborted) ctx.notify(`统计目录占用失败 · ${err.message}`);
+    } finally {
+      diskBusyIds.delete(inst.id);
+      if (!ctx.signal.aborted) render();
+    }
+  }
+
   function render() {
     const ordered = sortInstances(instances);
     const runningCount = ordered.filter(item => item.status === 'running').length;
-    summary.textContent = `共 ${ordered.length} 个实例 · ${runningCount} 运行中`;
+    let totalDiskBytes = 0;
+    let hasAnyDisk = false;
+    for (const item of ordered) {
+      if (typeof item.diskBytes === 'number' && Number.isFinite(item.diskBytes) && item.diskBytes >= 0) {
+        totalDiskBytes += item.diskBytes;
+        hasAnyDisk = true;
+      }
+    }
+    summary.textContent = hasAnyDisk
+      ? `共 ${ordered.length} 个实例 · ${runningCount} 运行中 · 总占用 ${formatBytes(totalDiskBytes)}`
+      : `共 ${ordered.length} 个实例 · ${runningCount} 运行中`;
     refreshBtn.disabled = loading;
 
     cards.replaceChildren();
@@ -386,6 +448,18 @@ function mountManager(hostEl, ctx, api) {
       if (inst.autoRestart) {
         meta.append(el('span', 'mc-badge mc-badge-accent', `自动重启 · ${inst.restartDelaySeconds}s`));
       }
+      const diskScanning = !!inst.diskScanning || diskBusyIds.has(inst.id);
+      const hasDisk = typeof inst.diskBytes === 'number' && Number.isFinite(inst.diskBytes) && inst.diskBytes >= 0;
+      const diskLabel = diskScanning ? '统计中…' : (hasDisk ? `占用 ${formatBytes(inst.diskBytes)}` : '占用 --');
+      const diskChip = el('button', 'mc-badge mc-disk-chip', diskLabel);
+      diskChip.type = 'button';
+      if (diskScanning) diskChip.dataset.scanning = 'true';
+      diskChip.disabled = diskScanning;
+      const diskTip = formatDiskTooltip(inst, diskScanning);
+      diskChip.title = diskTip;
+      diskChip.setAttribute('aria-label', diskTip);
+      diskChip.onclick = () => refreshDisk(inst);
+      meta.append(diskChip);
 
       const kv = el('div', 'mc-card-kv');
       const dirRow = el('div');

@@ -18,14 +18,22 @@ MAX_LOG_BYTES = 8 * 1024 * 1024
 MAX_CAPTURE_BYTES = 512 * 1024
 MAX_SEND_LEN = 4096
 
-# Comprehensive ANSI escape sequence patterns (CSI, OSC, DCS/PM/APC, 2-byte ESC).
+# Comprehensive ANSI escape sequence patterns (CSI, OSC, DCS/PM/APC/SOS, 2-byte ESC, BEL),
+# plus any Unicode replacement characters immediately adjacent to stripped sequences.
 _ANSI_RE = re.compile(
+    r'\ufffd*(?:'
     r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)'
-    r'|\x1b[PX^_][^\x1b]*\x1b\\'
+    r'|\x1b[PX^_][\s\S]*?\x1b\\'
     r'|\x1b\[[0-?]*[ -/]*[@-~]'
-    r'|\x1b[@-Z\\-_]'
+    r'|\x1b[()*+][0-9A-Za-z]'
+    r'|\x1b[@-Z\\-_=>]'
     r'|\x07'
+    r')+\ufffd*'
 )
+# Remaining C0/C1 control characters (preserving \t and \n), plus adjacent \ufffd artifacts.
+_CTRL_RE = re.compile(r'\ufffd*[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]+\ufffd*')
+# JLine prompt prefix (e.g. "⇒ ") leaking immediately before a log timestamp at line start.
+_JLINE_PROMPT_RE = re.compile(r'^\s*\u21d2\s*(?=\[\d{2}:\d{2}:\d{2})', re.MULTILINE)
 
 # Fallback POSIX signal numbers for cross-platform signal name resolution (e.g. unit tests on Windows).
 _POSIX_SIGNALS: dict[str, int] = {
@@ -99,8 +107,8 @@ def strip_ansi(text: str) -> str:
     cleaned = _ANSI_RE.sub('', text)
     if '\r' in cleaned:
         cleaned = cleaned.replace('\r\n', '\n').replace('\r', '')
-    if '\x00' in cleaned:
-        cleaned = cleaned.replace('\x00', '')
+    cleaned = _CTRL_RE.sub('', cleaned)
+    cleaned = _JLINE_PROMPT_RE.sub('', cleaned)
     return cleaned
 
 

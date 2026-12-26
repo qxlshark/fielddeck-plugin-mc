@@ -5,6 +5,7 @@ import asyncio
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 import logging
+import os
 from pathlib import Path
 import time
 from typing import Any
@@ -28,6 +29,36 @@ LOG = logging.getLogger('fielddeck.mc')
 ACTIVE_STATUSES = frozenset({'starting', 'running', 'stopping', 'restarting'})
 MAX_TAIL_CHUNK = 256 * 1024
 MAX_PARTIAL_BYTES = 8192
+DISK_CACHE_TTL = 60.0
+
+
+def scan_directory_usage(path: Path) -> tuple[int, int]:
+    """Return (total_bytes, file_count) via an iterative scandir walk without following symlinks."""
+    root = Path(path)
+    if not root.is_dir():
+        raise FileNotFoundError(f'工作目录不存在或不是目录: {root}')
+    total_bytes = 0
+    file_count = 0
+    stack: list[str] = [str(root)]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            st = entry.stat(follow_symlinks=False)
+                            total_bytes += st.st_size
+                            file_count += 1
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total_bytes, file_count
 
 
 class McManagerError(RuntimeError):
@@ -50,6 +81,11 @@ class InstanceRuntime:
     last_error: str | None = None
     manual_stop: bool = False
     adopted: bool = False
+    disk_bytes: int | None = None
+    disk_files: int | None = None
+    disk_updated_at: float | None = None
+    disk_scanning: bool = False
+    disk_error: str | None = None
     restart_task: asyncio.Task | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -79,6 +115,7 @@ class McManager:
         self._runtimes: dict[str, InstanceRuntime] = {}
         self._subs: dict[str, dict[tuple[int, str], Any]] = {}
         self._tail_tasks: dict[str, asyncio.Task] = {}
+        self._disk_tasks: dict[str, asyncio.Task] = {}
         self._supervisor_task: asyncio.Task | None = None
         self._stopped = False
 
@@ -116,11 +153,128 @@ class McManager:
                 'nextRestartAt': rt.next_restart_at,
                 'lastError': rt.last_error,
                 'adopted': rt.adopted,
+                'diskBytes': rt.disk_bytes,
+                'diskFiles': rt.disk_files,
+                'diskUpdatedAt': rt.disk_updated_at,
+                'diskScanning': rt.disk_scanning,
+                'diskError': rt.disk_error,
             }
         )
         return data
 
     def list_snapshots(self) -> list[dict]:
+        now = time.time()
+        snapshots: list[dict] = []
+        for cfg in self.store.list():
+            rt = self._runtime(cfg.id)
+            if rt.disk_updated_at is None or (now - rt.disk_updated_at) >= DISK_CACHE_TTL:
+                self._schedule_disk_scan(cfg, force=False, ttl=DISK_CACHE_TTL)
+            snapshots.append(self.snapshot(cfg))
+        return snapshots
+
+    def _cancel_disk_task(self, instance_id: str) -> asyncio.Task | None:
+        task = self._disk_tasks.pop(instance_id, None)
+        rt = self._runtimes.get(instance_id)
+        if rt is not None:
+            rt.disk_scanning = False
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+            return task
+        return None
+
+    def _schedule_disk_scan(
+        self,
+        cfg: InstanceConfig,
+        *,
+        force: bool = False,
+        ttl: float = DISK_CACHE_TTL,
+    ) -> asyncio.Task | None:
+        if self._stopped:
+            return None
+        existing = self._disk_tasks.get(cfg.id)
+        if existing is not None and not existing.done():
+            return existing
+        rt = self._runtime(cfg.id)
+        if rt.disk_scanning:
+            return existing
+        if not force and rt.disk_updated_at is not None and (time.time() - rt.disk_updated_at) < ttl:
+            return None
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        rt.disk_scanning = True
+        rt.disk_error = None
+        try:
+            task = asyncio.create_task(self._run_disk_scan(cfg.id, cfg.workdir))
+        except Exception:
+            rt.disk_scanning = False
+            raise
+        self._disk_tasks[cfg.id] = task
+        return task
+
+    async def _run_disk_scan(self, instance_id: str, workdir: str) -> dict | None:
+        rt = self._runtime(instance_id)
+        current_task = asyncio.current_task()
+        cancelled = False
+        try:
+            total_bytes, file_count = await asyncio.to_thread(scan_directory_usage, Path(workdir))
+            if self._stopped:
+                return None
+            cfg = self.store.get(instance_id)
+            if cfg is not None and cfg.workdir == workdir and self._runtimes.get(instance_id) is rt:
+                rt.disk_bytes = total_bytes
+                rt.disk_files = file_count
+                rt.disk_updated_at = time.time()
+                rt.disk_error = None
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        except Exception as exc:
+            if not self._stopped:
+                cfg = self.store.get(instance_id)
+                if cfg is not None and cfg.workdir == workdir and self._runtimes.get(instance_id) is rt:
+                    rt.disk_bytes = None
+                    rt.disk_files = None
+                    rt.disk_updated_at = time.time()
+                    rt.disk_error = str(exc)
+        finally:
+            if self._disk_tasks.get(instance_id) is current_task:
+                self._disk_tasks.pop(instance_id, None)
+                rt.disk_scanning = False
+
+        if cancelled or self._stopped:
+            return None
+        cfg = self.store.get(instance_id)
+        if cfg is None or cfg.workdir != workdir or self._runtimes.get(instance_id) is not rt:
+            return None
+        snap = self.snapshot(cfg)
+        await self._broadcast_status(instance=snap)
+        return snap
+
+    async def refresh_disk_usage(
+        self,
+        instance_id: str | None = None,
+        *,
+        force: bool = False,
+        ttl: float = DISK_CACHE_TTL,
+    ) -> dict | list[dict]:
+        """Scan one or all instance workdirs asynchronously and return updated snapshot(s)."""
+        if instance_id is not None:
+            cfg = self._require_config(instance_id)
+            task = self._schedule_disk_scan(cfg, force=force, ttl=ttl)
+            if task is not None:
+                await task
+            return self.snapshot(cfg)
+
+        configs = list(self.store.list())
+        tasks = [
+            task
+            for cfg in configs
+            if (task := self._schedule_disk_scan(cfg, force=force, ttl=ttl)) is not None
+        ]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         return [self.snapshot(cfg) for cfg in self.store.list()]
 
     def metadata_summary(self) -> dict:
@@ -203,8 +357,11 @@ class McManager:
         if self._supervisor_task is None or self._supervisor_task.done():
             self._supervisor_task = asyncio.create_task(self._supervisor_loop())
 
+        for cfg in configs:
+            self._schedule_disk_scan(cfg, force=False)
+
     async def shutdown(self) -> None:
-        """Stop supervisor, timers, and log tailers WITHOUT killing running tmux sessions."""
+        """Stop supervisor, timers, disk scanners, and log tailers WITHOUT killing running tmux sessions."""
         self._stopped = True
         tasks: list[asyncio.Task] = []
 
@@ -219,6 +376,14 @@ class McManager:
                 tasks.append(rt.restart_task)
             rt.restart_task = None
 
+        for task in list(self._disk_tasks.values()):
+            if not task.done():
+                task.cancel()
+                tasks.append(task)
+        self._disk_tasks.clear()
+        for rt in self._runtimes.values():
+            rt.disk_scanning = False
+
         for task in self._tail_tasks.values():
             if not task.done():
                 task.cancel()
@@ -230,11 +395,21 @@ class McManager:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def save_instance(self, raw: dict) -> dict:
+        raw_id = raw.get('id') if isinstance(raw, dict) else None
+        prev = self.store.get(raw_id.strip()) if isinstance(raw_id, str) else None
+        old_workdir = prev.workdir if prev is not None else None
         try:
             cfg = self.store.upsert(raw)
         except ValueError as exc:
             raise McManagerError('invalid', str(exc)) from exc
-        self._runtime(cfg.id)
+        rt = self._runtime(cfg.id)
+        if old_workdir is not None and old_workdir != cfg.workdir:
+            self._cancel_disk_task(cfg.id)
+            rt.disk_bytes = None
+            rt.disk_files = None
+            rt.disk_updated_at = None
+            rt.disk_error = None
+        self._schedule_disk_scan(cfg, force=False)
         snap = self.snapshot(cfg)
         await self._broadcast_status(instance=snap)
         return snap
@@ -246,6 +421,7 @@ class McManager:
             if rt.status in ACTIVE_STATUSES:
                 raise McManagerError('busy', '请先停止实例后再删除')
             self._cancel_restart_task_locked(rt)
+            self._cancel_disk_task(cfg.id)
             self.store.delete(cfg.id)
             self._runtimes.pop(cfg.id, None)
             self._stop_tailer(cfg.id)

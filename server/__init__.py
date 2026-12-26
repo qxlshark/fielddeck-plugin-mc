@@ -62,6 +62,20 @@ def setup(api):
     async def op_list(peer, req):
         return {'instances': manager.list_snapshots()}
 
+    async def op_disk(peer, req):
+        raw_inst = req.get('instanceId')
+        if raw_inst is None:
+            instance_id = None
+        elif isinstance(raw_inst, str) and raw_inst.strip():
+            instance_id = raw_inst.strip()
+        else:
+            raise RequestError('invalid', '实例 ID 无效')
+        force = _optional_bool(req, 'force', True)
+        result = await manager.refresh_disk_usage(instance_id, force=force)
+        if instance_id is not None:
+            return {'instance': result}
+        return {'instances': result}
+
     async def op_save(peer, req):
         payload = req.get('instance')
         if not isinstance(payload, dict):
@@ -123,6 +137,7 @@ def setup(api):
         return {'ok': True}
 
     api.operation('mc.list', 'mc.read', _wrap_call(op_list), background=True)
+    api.operation('mc.disk', 'mc.read', _wrap_call(op_disk), background=True)
     api.operation('mc.save', 'mc.manage', _wrap_call(op_save), background=True)
     api.operation('mc.delete', 'mc.manage', _wrap_call(op_delete), background=True)
     api.operation('mc.start', 'mc.control', _wrap_call(op_start), background=True)

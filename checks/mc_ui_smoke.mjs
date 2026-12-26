@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { activate, CommandHistory, classifyLogLine } from '../web/index.js';
+import { activate, CommandHistory, classifyLogLine, formatBytes } from '../web/index.js';
 
 class MockElement {
   constructor(tagName) {
@@ -129,7 +129,16 @@ assert.equal(hist.next('say hi'), 'draft');
 assert.equal(classifyLogLine('[12:00:00 ERROR]: Boom'), 'error');
 assert.equal(classifyLogLine('[12:00:00 WARN]: Slow tick'), 'warn');
 assert.equal(classifyLogLine('[12:00:00 INFO]: Done'), '');
-console.log('PASS: CommandHistory & log classifier');
+assert.equal(formatBytes(null), '--');
+assert.equal(formatBytes(undefined), '--');
+assert.equal(formatBytes(-5), '--');
+assert.equal(formatBytes(0), '0 B');
+assert.equal(formatBytes(512), '512 B');
+assert.equal(formatBytes(1536), '1.50 KiB');
+assert.equal(formatBytes(10 * 1024 * 1024), '10.00 MiB');
+assert.equal(formatBytes(Math.round(1.42 * 1024 ** 3)), '1.42 GiB');
+assert.equal(formatBytes(Math.round(2.5 * 1024 ** 4)), '2.50 TiB');
+console.log('PASS: CommandHistory, log classifier, and formatBytes');
 
 // 2. Test activate(api) registrations
 const styles = [];
@@ -200,6 +209,10 @@ const sampleInstances = [
     exitCode: null,
     restartCount: 0,
     lastError: null,
+    diskBytes: Math.round(1.42 * 1024 ** 3),
+    diskFiles: 1284,
+    diskUpdatedAt: 1700000000,
+    diskScanning: false,
   },
   {
     id: 'beta',
@@ -219,6 +232,10 @@ const sampleInstances = [
     exitCode: 0,
     restartCount: 0,
     lastError: null,
+    diskBytes: Math.round(0.73 * 1024 ** 3),
+    diskFiles: 412,
+    diskUpdatedAt: 1700000000,
+    diskScanning: false,
   },
 ];
 
@@ -257,6 +274,18 @@ function makeCtx(id, params = {}, perms = ['mc.read', 'mc.control', 'mc.manage']
         };
       }
       if (op === 'mc.command') return { ok: true, instanceId: fields.instanceId };
+      if (op === 'mc.disk') {
+        const target = sampleInstances.find(i => i.id === fields.instanceId);
+        return {
+          instance: {
+            ...structuredClone(target),
+            diskBytes: Math.round(2.0 * 1024 ** 3),
+            diskFiles: 1500,
+            diskUpdatedAt: 1700000100,
+            diskScanning: false,
+          },
+        };
+      }
       return { ok: true };
     },
   };
@@ -270,7 +299,35 @@ await new Promise(r => setTimeout(r, 10));
 
 const alphaCard = mgrEl.find(n => n.dataset?.instanceId === 'alpha');
 assert.ok(alphaCard, 'Alpha card rendered');
-const consoleBtn = alphaCard.find(n => n.tagName === 'BUTTON' && n.textContent === '日志终端');
+const summaryEl = mgrEl.find(n => n.className === 'mc-toolbar-summary');
+assert.ok(summaryEl.textContent.includes('总占用 2.15 GiB'), `unexpected summary: ${summaryEl.textContent}`);
+const alphaDiskChip = alphaCard.find(n => n.className === 'mc-badge mc-disk-chip');
+assert.ok(alphaDiskChip, 'Alpha disk chip rendered');
+assert.equal(alphaDiskChip.textContent, '占用 1.42 GiB');
+assert.ok(alphaDiskChip.title.includes('1,284 个文件'), `unexpected tooltip: ${alphaDiskChip.title}`);
+assert.ok(alphaDiskChip.title.includes('点击重新统计'));
+
+// Clicking disk chip calls mc.disk with force=true and updates chip text
+alphaDiskChip.onclick();
+await new Promise(r => setTimeout(r, 10));
+const diskReq = mgrCtx.requests.find(r => r.op === 'mc.disk');
+assert.deepEqual(diskReq?.fields, { instanceId: 'alpha', force: true });
+const updatedAlphaCard = mgrEl.find(n => n.dataset?.instanceId === 'alpha');
+const updatedDiskChip = updatedAlphaCard.find(n => n.className === 'mc-badge mc-disk-chip');
+assert.equal(updatedDiskChip.textContent, '占用 2.00 GiB');
+
+// Scanning state renders spinner label & disables chip
+mgrView.message({
+  op: 'mc.status',
+  instance: { ...sampleInstances[1], diskScanning: true },
+});
+const scanningBetaCard = mgrEl.find(n => n.dataset?.instanceId === 'beta');
+const scanningChip = scanningBetaCard.find(n => n.className === 'mc-badge mc-disk-chip');
+assert.equal(scanningChip.textContent, '统计中…');
+assert.equal(scanningChip.dataset.scanning, 'true');
+assert.equal(scanningChip.disabled, true);
+
+const consoleBtn = updatedAlphaCard.find(n => n.tagName === 'BUTTON' && n.textContent === '日志终端');
 consoleBtn.onclick();
 assert.equal(openedPanes.length, 1);
 assert.equal(openedPanes[0].type, 'mc.console');
