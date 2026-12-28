@@ -2,6 +2,24 @@
 
 基于 **Fielddeck Plugin API 2** 的独立外部 Minecraft 服务端托管插件（兼容 `fielddeck >= 0.3.0`，当前版本 `0.2.0`）。通过目标主机本地 `tmux` 托管多实例 Minecraft 服务端，支持 `systemd` 用户作用域隔离、精确 JVM 退出/信号捕获、崩溃自动重启、多窗格共享日志终端以及非阻塞工作目录磁盘统计。
 
+## 画廊 / Gallery
+
+![fielddeck-plugin-mc Visual Gallery](gallery/showcase.png)
+
+<details>
+<summary>查看全部 6 张全分辨率原图（16:9 / 21:9 / 9:16 / 32:9 / 4:3 · 深浅双色）</summary>
+
+| 编号 | 比例 | 主题 | 场景说明 | 原图 |
+| --- | --- | --- | --- | --- |
+| **a** | 16:9 | 深色 | 五窗格 MC 运维看板（多实例管理卡片、htop、`server.properties` 编辑与双实例共享控制台） | [a-dark-16x9-mc-ops-dashboard.png](gallery/a-dark-16x9-mc-ops-dashboard.png) |
+| **b** | 21:9 | 浅色 | 宽屏配置与控制台联动（实例状态与磁盘统计、CodeMirror 6 配置文件编辑与实时日志流） | [b-light-21x9-mc-config-console.png](gallery/b-light-21x9-mc-config-console.png) |
+| **c** | 9:16 | 深色 | 竖屏巡检布局（多实例状态卡片、实时控制台指令输入与紧凑资源监控） | [c-dark-9x16-mc-portrait.png](gallery/c-dark-9x16-mc-portrait.png) |
+| **d** | 32:9 | 深色 | 全景 Minecraft 集群监控墙（管理面板、双独立日志终端、配置编辑与系统/网络遥测） | [d-dark-32x9-mc-ultrawide.png](gallery/d-dark-32x9-mc-ultrawide.png) |
+| **e** | 4:3 | 深色 | 实例编辑配置弹窗（JVM 启动参数、监听端口、优雅停止超时与崩溃自动重启状态机参数） | [e-dark-4x3-mc-instance-modal.png](gallery/e-dark-4x3-mc-instance-modal.png) |
+| **f** | 16:9 | 浅色 | 置顶浮动 MC 控制台（Pin 图钉置顶叠放于实例管理器与配置文件编辑器之上） | [f-light-16x9-mc-floating-console.png](gallery/f-light-16x9-mc-floating-console.png) |
+
+</details>
+
 ## 核心能力（0.2.0）
 
 - **多实例配置管理**：实例配置原子持久化到 `mc-instances.json`（POSIX 权限 `0600`），严格校验实例 ID、工作目录、启动参数、端口及重启策略。
