@@ -1,44 +1,66 @@
 # fielddeck-plugin-mc
 
-基于 **Fielddeck Plugin API 2** 的独立外部 Minecraft 服务端托管插件（Stage 1 MVP）。通过目标主机本地 `tmux` 托管多实例 Minecraft 服务端，支持崩溃自动重启与多窗格共享实时日志终端。
+基于 **Fielddeck Plugin API 2** 的独立外部 Minecraft 服务端托管插件（兼容 `fielddeck >= 0.3.0`，当前版本 `0.2.0`）。通过目标主机本地 `tmux` 托管多实例 Minecraft 服务端，支持 `systemd` 用户作用域隔离、精确 JVM 退出/信号捕获、崩溃自动重启、多窗格共享日志终端以及非阻塞工作目录磁盘统计。
 
-## 核心能力（Stage 1 MVP）
+## 核心能力（0.2.0）
 
 - **多实例配置管理**：实例配置原子持久化到 `mc-instances.json`（POSIX 权限 `0600`），严格校验实例 ID、工作目录、启动参数、端口及重启策略。
-- **基于 `tmux` 的进程托管**：
-  - 使用 `tmux new-session -d -s fd-mc-<id> -c <workdir> -- <argv...>` 直接拉起服务端进程，避免额外外壳吞掉退出码。
-  - 启用 `remain-on-exit on` 与 `pipe-pane -o` 持续落盘日志，无浏览器连接时日志不丢失，且能精确捕获普通非零退出码与信号终止（`128 + signal`）。
+- **基于 `tmux` 的多实例进程托管**：
+  - 按 `fd-mc-<id>` 会话命名隔离多实例，启用 `remain-on-exit on` 与 `pipe-pane -o` 持续落盘日志，无浏览器连接时日志不丢失。
   - **网关重启接管**：Fielddeck 网关关闭时不终止运行中的 `tmux` 会话；重启后自动发现并重新接管运行中的 `fd-mc-*` 实例。
+- **`systemd` 用户作用域隔离**：
+  - 启动新的 `tmux` 服务器时，若环境提供 `systemd-run`，自动通过 `systemd-run --user --scope` 在独立瞬态用户作用域中拉起，避免 `fielddeck@gateway.service` 重启（`KillMode=control-group`）连带终止运行中的 Minecraft 服务端进程。
+- **精确 JVM 退出码与 `SIGKILL` 捕获**：
+  - 使用最小化前台 POSIX 退出码包装器（直接保留 TTY 标准输入/输出）并配合 `pane_dead` 后 SIGCHLD 回收等待窗口重试，确保大型多线程 JVM 正常退出、异常非零退出或被信号强杀（`128 + signal`，如 `SIGKILL` -> `137`）时都能准确捕获退出状态。
 - **崩溃自动重启状态机**：
-  - 区分手动停止（`manual_stop=True`，绝不触发自动重启）、正常 0 退出与非零异常崩溃。
+  - 区分手动停止（`manual_stop=True`，绝不触发自动重启）、正常 `0` 退出与非零异常崩溃。
   - 支持等待延迟（`restartDelaySeconds`）、连续重启上限（`maxRestarts`）、稳定运行后计数器清零（`stableResetSeconds`），以及重启等待期内随时手动取消。
 - **多窗格共享日志终端**：
   - 同一实例支持多个窗格、多个浏览器客户端同时订阅实时日志；多实例间严格按 `instanceId` 隔离，无串流。
-  - 支持自动滚动/暂停、清空视图以及每窗格独立的 `ArrowUp` / `ArrowDown` 历史指令导航。
+  - 内置 ANSI/控制字符与 JLine 提示符清理、自动滚动/暂停、清空视图，以及每窗格独立的 `ArrowUp` / `ArrowDown` 历史指令导航。
+- **非阻塞工作目录磁盘统计（`mc.disk`）**：
+  - 通过异步线程执行迭代式 `os.scandir`（不跟随符号链接）统计各实例工作目录体积与文件数，不阻塞网关事件循环；内置 60 秒 TTL 缓存并支持手动强制刷新。
 
 ## 权限模型（RBAC）
 
 | 能力 | 默认角色 | 说明 |
 | --- | --- | --- |
-| `mc.read` | `viewer`, `operator`, `admin` | 查看实例列表与状态、订阅实时日志 |
+| `mc.read` | `viewer`, `operator`, `admin` | 查看实例列表、状态与磁盘占用，订阅实时日志 |
 | `mc.control` | `operator`, `admin` | 启动、停止、强杀、重启实例以及发送控制台指令 |
 | `mc.manage` | `admin` | 新建、编辑、删除实例配置 |
 
+## 兼容性与依赖
+
+- **Fielddeck**：`>= 0.3.0`（Plugin API 2）
+- **目标主机外部依赖**（插件仅做只读检测，不会自动安装）：
+  - `tmux`（如 `sudo apt install tmux`）
+  - 与服务端版本匹配的 Java Runtime（如 OpenJDK 21 / 17）
+  - 可选：`systemd-run`（用于新建 `tmux` 服务器的独立用户作用域隔离）
+
 ## 安装与启用
 
-1. 在目标主机安装外部运行时依赖（插件仅做只读检测，不会自动安装）：
-   - `tmux`（如 `sudo apt install tmux`）
-   - 与服务端版本匹配的 Java Runtime（如 OpenJDK 21 / 17）
-2. 将本插件目录路径加入 `FIELDDECK_PLUGIN_DIRS`（或在启动网关时传入 `--plugin-dir`），并在 `FIELDDECK_PLUGINS` 中追加 `mc`：
+### 方式一：通过 `FIELDDECK_PLUGIN_DIRS` 环境变量
+
+将本插件目录路径加入 `FIELDDECK_PLUGIN_DIRS`（或在启动网关时传入 `--plugin-dir`），并在 `FIELDDECK_PLUGINS` 中追加 `mc`：
 
 ```bash
 export FIELDDECK_PLUGIN_DIRS="/opt/fielddeck-plugins/fielddeck-plugin-mc"
 export FIELDDECK_PLUGINS="system,services,terminal,files,mc"
 ```
 
-3. 可选环境变量：
-   - `FIELDDECK_MC_CONFIG`：自定义实例配置文件路径（默认 `$FIELDDECK_CONFIG_DIR/mc-instances.json` 或 `~/.config/fielddeck/mc-instances.json`）
-   - `FIELDDECK_MC_LOG_DIR`：自定义日志目录路径（默认 `$FIELDDECK_CONFIG_DIR/mc-logs` 或 `~/.config/fielddeck/mc-logs`）
+### 方式二：通过 `~/.config/fielddeck/plugin-dirs` 文件
+
+当未设置 `FIELDDECK_PLUGIN_DIRS` 时，Fielddeck 启动脚本会自动读取 `~/.config/fielddeck/plugin-dirs`（每行一个插件目录，忽略空行与 `#` 注释）：
+
+```bash
+mkdir -p ~/.config/fielddeck
+echo "/opt/fielddeck-plugins/fielddeck-plugin-mc" >> ~/.config/fielddeck/plugin-dirs
+```
+
+### 可选环境变量
+
+- `FIELDDECK_MC_CONFIG`：自定义实例配置文件路径（默认 `$FIELDDECK_CONFIG_DIR/mc-instances.json` 或 `~/.config/fielddeck/mc-instances.json`）
+- `FIELDDECK_MC_LOG_DIR`：自定义日志目录路径（默认 `$FIELDDECK_CONFIG_DIR/mc-logs` 或 `~/.config/fielddeck/mc-logs`）
 
 ### 实例配置示例
 
@@ -64,8 +86,8 @@ export FIELDDECK_PLUGINS="system,services,terminal,files,mc"
 
 ## WebSocket 操作协议
 
-- 请求操作：`mc.list`、`mc.save`、`mc.delete`、`mc.start`、`mc.stop`、`mc.kill`、`mc.restart`、`mc.command`、`mc.logs.subscribe`、`mc.logs.unsubscribe`
-- 服务端推送：`mc.status`（实例状态或删除事件）、`mc.log`（按 `instanceId` 隔离的实时日志行批次）
+- 请求操作：`mc.list`、`mc.disk`、`mc.save`、`mc.delete`、`mc.start`、`mc.stop`、`mc.kill`、`mc.restart`、`mc.command`、`mc.logs.subscribe`、`mc.logs.unsubscribe`
+- 服务端推送：`mc.status`（实例状态、磁盘统计或删除事件）、`mc.log`（按 `instanceId` 隔离的实时日志行批次）
 
 ## 验证与测试
 
@@ -77,3 +99,7 @@ PYTHONPATH=/path/to/fielddeck/server python3 checks/mc_plugin_smoke.py
 node --check web/index.js
 node checks/mc_ui_smoke.mjs
 ```
+
+## 许可证
+
+本项目基于 [MIT License](LICENSE) 开源。
