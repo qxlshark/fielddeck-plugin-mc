@@ -24,7 +24,7 @@
 
 - **多实例配置管理**：实例配置原子持久化到 `mc-instances.json`（POSIX 权限 `0600`），严格校验实例 ID、工作目录、启动参数、端口及重启策略。
 - **基于 `tmux` 的多实例进程托管**：
-  - 按 `fd-mc-<id>` 会话命名隔离多实例，启用 `remain-on-exit on` 与 `pipe-pane -o` 持续落盘日志，无浏览器连接时日志不丢失。
+  - 按 `fd-mc-<id>` 会话命名隔离多实例，启用 `remain-on-exit on` 与幂等 `pipe-pane` 持续落盘日志，网关重启或无浏览器连接时日志不丢失。
   - **网关重启接管**：Fielddeck 网关关闭时不终止运行中的 `tmux` 会话；重启后自动发现并重新接管运行中的 `fd-mc-*` 实例。
 - **`systemd` 用户作用域隔离**：
   - 启动新的 `tmux` 服务器时，若环境提供 `systemd-run`，自动通过 `systemd-run --user --scope` 在独立瞬态用户作用域中拉起，避免 `fielddeck@gateway.service` 重启（`KillMode=control-group`）连带终止运行中的 Minecraft 服务端进程。

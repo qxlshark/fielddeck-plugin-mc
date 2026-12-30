@@ -332,7 +332,10 @@ class TmuxClient:
         if not log_file.exists():
             log_file.touch(exist_ok=True)
         pipe_cmd = f'cat >> {shlex.quote(str(log_file))}'
-        res = await self._run('pipe-pane', '-o', '-t', session, pipe_cmd)
+        # Do NOT pass `-o`: in tmux, `pipe-pane -o` toggles an existing pipe OFF
+        # when re-adopting running sessions across gateway restarts. Omitting `-o`
+        # cleanly replaces any prior pipe and idempotently guarantees pane_pipe=1.
+        res = await self._run('pipe-pane', '-t', session, pipe_cmd)
         if res.returncode != 0 and not _is_missing_session_error(res.stderr):
             raise TmuxError('tmux_pipe_failed', f'绑定日志管道失败: {res.stderr.strip() or res.returncode}')
 

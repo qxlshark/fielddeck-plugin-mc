@@ -135,6 +135,7 @@ class FakeTmuxHarness:
             return CommandResult(0, '', '')
 
         if cmd == 'pipe-pane':
+            assert '-o' not in argv, f'pipe-pane must not pass -o (toggles open pipe off): {argv}'
             sess = argv[argv.index('-t') + 1]
             s = self.sessions.get(sess)
             if s is None:
@@ -903,9 +904,22 @@ async def test_real_tmux_if_available(tmp: Path):
                 break
             await asyncio.sleep(0.1)
         assert any('ECHO:hello_world' in line for line in seen), seen
+        # Simulate gateway restart re-attaching pipe-pane to an already-piped live session:
+        # pipe must stay open (pane_pipe == 1) and continue streaming subsequent output.
+        await tmux.attach_pipe_pane(session_name(live_id), mgr.log_path(live_id))
+        pipe_check = await tmux._run('display-message', '-p', '-t', session_name(live_id), '#{pane_pipe}')
+        assert pipe_check.returncode == 0 and pipe_check.stdout.strip() == '1', pipe_check
+        await mgr.send_command(live_id, 'after_reattach')
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            seen = [line for m in peer.messages if m.get('op') == 'mc.log' for line in m['lines']]
+            if any('ECHO:after_reattach' in line for line in seen):
+                break
+            await asyncio.sleep(0.1)
+        assert any('ECHO:after_reattach' in line for line in seen), seen
         stopped = await mgr.stop(live_id)
         assert stopped['status'] == 'stopped' and stopped['exitCode'] == 0
-        print('PASS: real tmux remain-on-exit, exit code 42, SIGKILL 137, pipe-pane streaming, and graceful stop')
+        print('PASS: real tmux remain-on-exit, exit code 42, SIGKILL 137, idempotent pipe-pane re-attach, and graceful stop')
     finally:
         await mgr.shutdown()
         for inst_id in (crash_id, kill_id, live_id):
